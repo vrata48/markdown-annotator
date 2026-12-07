@@ -607,7 +607,100 @@
     return '<span class="ann-wrap" ' + editAttrs + '>' + mark + badge + '</span>';
   }
 
-  // Apply the mermaid fence override to a markdown-it instance (shared config).
+  // ── Raw HTML in the document ────────────────────────────────────────────────
+  // Rendered content goes in with innerHTML, in the app's origin, and in a
+  // shared session it is someone else's text. So HTML is never passed through:
+  // a tag is re-emitted only when its name is on the list, rebuilt from the
+  // attributes on the list (never class, id or data-*: annotation markup must
+  // not be forgeable), and everything else comes out as visible text. Comments
+  // are dropped. Styles are limited to look (colour, type, spacing, borders) —
+  // nothing that positions an element over the app or loads a resource.
+  const HTML_TAGS = new Set(('table thead tbody tfoot tr td th caption colgroup col div span p br hr ' +
+    'b i u s strong em mark small sub sup del ins kbd code pre blockquote abbr center ' +
+    'ul ol li dl dt dd h1 h2 h3 h4 h5 h6 details summary a img').split(' '));
+  const HTML_TAG_RE = new RegExp('<!--[\\s\\S]*?-->' +
+    '|<\\/([A-Za-z][A-Za-z0-9]*)\\s*>' +
+    '|<([A-Za-z][A-Za-z0-9]*)((?:\\s+[^\\s"\'=<>`\\/]+(?:\\s*=\\s*(?:[^\\s"\'=<>`]+|\'[^\']*\'|"[^"]*"))?)*)\\s*\\/?>', 'g');
+  const HTML_ATTR_RE = new RegExp('([^\\s"\'=<>`\\/]+)(?:\\s*=\\s*(?:([^\\s"\'=<>`]+)|\'([^\']*)\'|"([^"]*)"))?', 'g');
+  const STYLE_PROP_RE = new RegExp('^(?:color|background|background-color|opacity|' +
+    'font-weight|font-style|font-size|font-family|font-variant|line-height|letter-spacing|' +
+    'text-align|text-decoration|text-transform|text-indent|vertical-align|white-space|word-break|' +
+    'width|min-width|max-width|height|min-height|max-height|' +
+    'padding(?:-(?:top|right|bottom|left))?|margin(?:-(?:top|right|bottom|left))?|' +
+    'border(?:-(?:top|right|bottom|left))?(?:-(?:color|style|width))?|border-radius|border-collapse|border-spacing)$');
+  // No resource loads, no escapes, no negative lengths (pulling content out of the sheet).
+  const STYLE_VALUE_BAD = new RegExp('url\\s*\\(|image\\s*\\(|image-set|element\\s*\\(|expression|\\/\\*|[&\\\\<>{}@]|(?:^|[\\s,(])-[\\d.]', 'i');
+
+  function sanitizeStyle(value) {
+    const out = [];
+    for (const decl of String(value).split(';')) {
+      const at = decl.indexOf(':');
+      if (at < 0) continue;
+      const prop = decl.slice(0, at).trim().toLowerCase();
+      const val = decl.slice(at + 1).trim();
+      if (!val || val.length > 200 || !STYLE_PROP_RE.test(prop) || STYLE_VALUE_BAD.test(val)) continue;
+      out.push(prop + ': ' + val);
+    }
+    return out.join('; ');
+  }
+
+  // http(s), mailto, or a relative address. An entity or a colon before the
+  // first / ? # could spell another scheme once the browser decodes it.
+  function safeUrl(value) {
+    const url = String(value).replace(/[\u0000- \u007f]/g, '');
+    const head = url.split(/[\/?#]/)[0];
+    if (head.includes('&')) return null;
+    if (head.includes(':') && !/^(?:https?|mailto):$/i.test(head.slice(0, head.indexOf(':') + 1))) return null;
+    return url;
+  }
+
+  function sanitizeAttr(tag, name, value) {
+    // An annotation placeholder inside an attribute would be swapped for markup there.
+    if (value.includes('​')) return null;
+    switch (name) {
+      case 'style': return sanitizeStyle(value) || null;
+      case 'title': case 'alt': return value;
+      case 'align': case 'valign': return /^(?:left|right|center|justify|top|middle|bottom)$/i.test(value) ? value : null;
+      case 'width': case 'height': return /^\d{1,4}%?$/.test(value) ? value : null;
+      case 'colspan': case 'rowspan': case 'span': case 'start': return /^\d{1,3}$/.test(value) ? value : null;
+      case 'dir': return /^(?:ltr|rtl)$/i.test(value) ? value : null;
+      case 'lang': return /^[A-Za-z-]{1,20}$/.test(value) ? value : null;
+      case 'open': return tag === 'details' ? '' : null;
+      case 'href': return tag === 'a' ? safeUrl(value) : null;
+      case 'src': return tag === 'img' ? safeUrl(value) : null;
+      default: return null;
+    }
+  }
+
+  function sanitizeHtml(html) {
+    const text = (s) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    let out = '', last = 0, m;
+    HTML_TAG_RE.lastIndex = 0;
+    while ((m = HTML_TAG_RE.exec(html))) {
+      out += text(html.slice(last, m.index));
+      last = m.index + m[0].length;
+      const name = (m[1] || m[2] || '').toLowerCase();
+      if (!name) continue;  // a comment
+      if (!HTML_TAGS.has(name)) { out += text(m[0]); continue; }
+      if (m[1]) { out += '</' + name + '>'; continue; }
+      let tag = '<' + name, a;
+      const seen = new Set();
+      HTML_ATTR_RE.lastIndex = 0;
+      while ((a = HTML_ATTR_RE.exec(m[3] || ''))) {
+        const attr = a[1].toLowerCase();
+        if (seen.has(attr)) continue;  // the browser keeps the first of a repeated attribute
+        seen.add(attr);
+        const value = sanitizeAttr(name, attr, a[2] != null ? a[2] : a[3] != null ? a[3] : a[4] != null ? a[4] : '');
+        if (value == null) continue;
+        tag += ' ' + attr + (value === '' ? '' : '="' + value.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '"');
+      }
+      out += tag + '>';
+    }
+    return out + text(html.slice(last));
+  }
+
+  // Shared renderer config: the mermaid fence, and raw HTML through sanitizeHtml
+  // (only reached when the instance was created with html: true).
   function configureMd(md) {
     const defaultFence = md.renderer.rules.fence ||
       ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
@@ -619,6 +712,8 @@
       }
       return defaultFence(tokens, idx, options, env, self);
     };
+    md.renderer.rules.html_block = md.renderer.rules.html_inline =
+      function (tokens, idx) { return sanitizeHtml(tokens[idx].content); };
     return md;
   }
 
@@ -963,6 +1058,7 @@
     preprocessCriticMarkup,
     annHtml,
     configureMd,
+    sanitizeHtml,
     renderAnnotated,
     stripAnnotationHtml,
     normalizeHtml,

@@ -541,3 +541,69 @@ test('the review brief folds a thread onto one index line', () => {
   assert.match(brief, /\*\*Comment\*\* on `x` — `@Ann: hi @Bob: yo`/);
   assert.equal(brief.split('\n').filter(l => /^> \d+\. /.test(l)).length, 1);
 });
+
+// ── Raw HTML: only listed tags and attributes get through ──
+test('sanitizeHtml keeps listed tags with listed attributes and look-only styles', () => {
+  assert.equal(Core.sanitizeHtml('<tr style="background-color:#fee; color: red"><td colspan=2 align="center">hi</td></tr>'),
+    '<tr style="background-color: #fee; color: red"><td colspan="2" align="center">hi</td></tr>');
+  assert.equal(Core.sanitizeHtml('<SPAN STYLE="COLOR:RED">y</SPAN><br/><details open><summary>s</summary></details>'),
+    '<span style="color: RED">y</span><br><details open><summary>s</summary></details>');
+  assert.equal(Core.sanitizeHtml('<a href="https://a.b/c?x=1&y=2" title=\'say "hi"\'>ok</a>'),
+    '<a href="https://a.b/c?x=1&y=2" title="say &quot;hi&quot;">ok</a>');
+  assert.equal(Core.sanitizeHtml('a < b and <b>c</b> &amp; &nbsp;'), 'a &lt; b and <b>c</b> &amp; &nbsp;');
+});
+
+test('sanitizeHtml shows unlisted tags as text and drops comments', () => {
+  assert.equal(Core.sanitizeHtml('<script>alert(1)</script>'), '&lt;script&gt;alert(1)&lt;/script&gt;');
+  assert.equal(Core.sanitizeHtml('<style>p{}</style><iframe src=x></iframe><form><input></form>'),
+    '&lt;style&gt;p{}&lt;/style&gt;&lt;iframe src=x&gt;&lt;/iframe&gt;&lt;form&gt;&lt;input&gt;&lt;/form&gt;');
+  assert.equal(Core.sanitizeHtml('<svg onload=x><math><base href=x><meta http-equiv=refresh><link rel=x><object>'),
+    '&lt;svg onload=x&gt;&lt;math&gt;&lt;base href=x&gt;&lt;meta http-equiv=refresh&gt;&lt;link rel=x&gt;&lt;object&gt;');
+  assert.equal(Core.sanitizeHtml('a<!-- hidden <b> -->b'), 'ab');
+  assert.equal(Core.sanitizeHtml('<!-- never closed <b>x</b>'), '&lt;!-- never closed <b>x</b>');
+});
+
+test('sanitizeHtml drops handlers, identity attributes and anything that could forge annotation markup', () => {
+  assert.equal(Core.sanitizeHtml('<td onclick="x()" class="ann-wrap" id=a name=b data-ann-group=1 tabindex=0 role=group>hi</td>'), '<td>hi</td>');
+  assert.equal(Core.sanitizeHtml('<img src=x onerror=alert(1)>'), '<img src="x">');
+  assert.equal(Core.sanitizeHtml('<span style="color:red" style="position:fixed">x</span>'), '<span style="color: red">x</span>');
+  assert.equal(Core.sanitizeHtml('<span title="a​ANN0​b">x</span>'), '<span>x</span>');
+  assert.equal(Core.sanitizeHtml('<td colspan=99999 width="100%" height=javascript:1>x</td>'), '<td width="100%">x</td>');
+});
+
+test('sanitizeHtml styles cannot position, load a resource or leave the sheet', () => {
+  const style = (css) => Core.sanitizeHtml('<p style="' + css + '">x</p>');
+  assert.equal(style('position:fixed; top:0; z-index:9; display:none; transform:scale(9); pointer-events:none; content:x'), '<p>x</p>');
+  assert.equal(style('background:url(http://x/y.png); background-color: URL (x)'), '<p>x</p>');
+  assert.equal(style('background:&#117;rl(x); color:u/**/rl(x); color:expression(1); x:red;}*{color:blue'), '<p>x</p>');
+  assert.equal(style('margin-left:-50px; margin: 0 -4px; text-indent: -1em; padding: 4px 8px'), '<p style="padding: 4px 8px">x</p>');
+  assert.equal(style('color: var(--ok); border: 1px solid rgb(1, 2, 3); font-weight:bold'), '<p style="color: var(--ok); border: 1px solid rgb(1, 2, 3); font-weight: bold">x</p>');
+});
+
+test('sanitizeHtml links and images take http(s), mailto and relative addresses only', () => {
+  const href = (url) => Core.sanitizeHtml('<a href="' + url + '">x</a>');
+  assert.equal(href('javascript:alert(1)'), '<a>x</a>');
+  assert.equal(href('JaVa\tScRipt:alert(1)'), '<a>x</a>');
+  assert.equal(href('jav&#x61;script:alert(1)'), '<a>x</a>');
+  assert.equal(href('javascript&colon;alert(1)'), '<a>x</a>');
+  assert.equal(href('data:text/html,x'), '<a>x</a>');
+  assert.equal(href('vbscript:x'), '<a>x</a>');
+  assert.equal(href('mailto:a@b.c'), '<a href="mailto:a@b.c">x</a>');
+  assert.equal(href('../other.md#part'), '<a href="../other.md#part">x</a>');
+  assert.equal(href('#part'), '<a href="#part">x</a>');
+  assert.equal(Core.sanitizeHtml('<img src="javascript:alert(1)" alt="a"><img src="pic/a.png"><span href="http://x">y</span>'),
+    '<img alt="a"><img src="pic/a.png"><span>y</span>');
+});
+
+test('raw HTML in a document renders through the sanitizer, annotations included', withMd, () => {
+  const html = require('markdown-it')({ html: true, linkify: true, typographer: true });
+  Core.configureMd(html);
+  const src = '<table>\n<tr style="background:#fee" onclick="x()"><td>plain {== cell ==}{>> why <<}</td></tr>\n</table>\n\ntext <span style="color:red" class="ann-wrap">red</span> <script>x</script>';
+  const out = Core.renderAnnotated(html, src);
+  assert.ok(out.includes('<tr style="background: #fee"><td>plain <span class="ann-wrap"'), out);
+  assert.ok(out.includes('<span style="color: red">red</span> &lt;script&gt;x&lt;/script&gt;'), out);
+  assert.equal(out.split('class="ann-wrap"').length, 2, 'only the real annotation is annotation markup');
+  const cell = src.indexOf('plain');
+  const target = Core.analyzeTarget(src.replace('{== cell ==}{>> why <<}', 'cell'), { type: 'range', start: cell, end: cell + 5 }, html);
+  assert.equal(target.kind, 'inline');
+});

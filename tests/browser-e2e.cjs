@@ -255,6 +255,34 @@ async function selectText(page, needle) {
       assert(afterRefresh.ins === 'leaps' && afterRefresh.del === 'jumps', 'changes were lost on the ' + round + ' page refresh: ' + JSON.stringify(afterRefresh));
     }
 
+    // Raw HTML: a styled table row renders, hostile markup stays inert text,
+    // nothing can pose as annotation markup, and a cell can still be annotated.
+    await writeChanges('# Html\n\n<table>\n<tr style="background-color: rgb(255, 238, 238); position: fixed"><td onclick="window.__pwned = 1" class="ann-wrap" id="x">Alpha cell</td><td>Beta</td></tr>\n</table>\n\nText <span style="color: rgb(200, 0, 0)">red</span> <script>window.__pwned = 1</script><img src="x" onerror="window.__pwned = 1">\n\n<!-- a hidden note -->\n\nEnd.');
+    await page.evaluate(() => reloadFromDisk());
+    await page.locator('#content tr').waitFor();
+    await page.waitForTimeout(300);  // the broken image has failed by now: its handler must not have run
+    const rawHtml = await page.evaluate(() => {
+      const row = document.querySelector('#content tr');
+      return {
+        rowColor: getComputedStyle(row).backgroundColor,
+        rowPosition: getComputedStyle(row).position,
+        spanColor: getComputedStyle(document.querySelector('#content p span')).color,
+        pwned: window.__pwned,
+        hostile: document.querySelectorAll('#content script, #content [onclick], #content [onerror], #content [id], #content td.ann-wrap, #content .ann-wrap').length,
+        text: document.querySelector('#content').textContent,
+      };
+    });
+    assert(rawHtml.rowColor === 'rgb(255, 238, 238)' && rawHtml.spanColor === 'rgb(200, 0, 0)', 'inline styles did not render: ' + JSON.stringify(rawHtml));
+    assert(rawHtml.rowPosition !== 'fixed' && rawHtml.pwned === undefined && rawHtml.hostile === 0, 'hostile HTML got through: ' + JSON.stringify(rawHtml));
+    assert(rawHtml.text.includes('<script>window.__pwned = 1</script>') && !rawHtml.text.includes('hidden note'), 'unlisted tags or comments rendered wrong: ' + JSON.stringify(rawHtml.text));
+    await selectText(page, 'Alpha');
+    await page.locator('#annotation-popup.visible').waitFor();
+    await page.locator('#annotation-input').fill('Styled cell');
+    await page.locator('#btn-ann-save').click();
+    assert(await page.evaluate(() => state.rawMarkdown.includes('id="x">{== Alpha ==}{>> Styled cell <<} cell</td>')), 'annotation inside an HTML cell missed the source');
+    assert(await page.evaluate(() => getComputedStyle(document.querySelector('#content tr')).backgroundColor === 'rgb(255, 238, 238)' &&
+      document.querySelectorAll('#content td .ann-wrap').length === 1), 'annotating an HTML cell broke its row');
+
     // Mermaid diagrams: a changed one lists its changed source lines above
     // the picture (its text is an SVG, there are no words to mark), a new and
     // a removed one are marked as blocks, and all of them still draw.

@@ -79,10 +79,11 @@ $('#message-cancel').addEventListener('click', () => finishMessage(false));
 
 // ── Markdown-it setup ──────────────────────────────────────
 const md = markdownit({
-  // Markdown comes from arbitrary local files. Keep raw HTML inert: rendered
-  // content is inserted with innerHTML, and allowing tags here would let a
-  // document execute event-handler JavaScript in the app's origin.
-  html: false,
+  // Raw HTML is parsed, but never passed through: Core.configureMd routes
+  // every HTML token through Core.sanitizeHtml (listed tags and attributes
+  // only, the rest shown as text). Rendered content goes in with innerHTML in
+  // the app's origin, so an unfiltered tag could run event-handler JavaScript.
+  html: true,
   linkify: true,
   typographer: true,
   highlight(str, lang) {
@@ -1131,6 +1132,15 @@ function clearChanges() {
 function changeUnits(root) {
   const out = [];
   (function walk(el) {
+    // Raw HTML can leave text straight inside a container (a lone unlisted
+    // tag on its own line renders as bare text). Only elements can be
+    // compared and marked, so such text gets a plain wrapper of its own.
+    for (const node of [...el.childNodes]) {
+      if (node.nodeType !== Node.TEXT_NODE || !node.data.trim()) continue;
+      const span = el.ownerDocument.createElement('span');
+      node.before(span);
+      span.appendChild(node);
+    }
     for (const child of el.children) {
       if (/^(UL|OL|BLOCKQUOTE|TABLE|THEAD|TBODY|TR|DL)$/.test(child.tagName)) { walk(child); continue; }
       out.push(child);
@@ -1547,7 +1557,7 @@ function applyColWidths(table, cells, widths) {
 
 function initTableResize() {
   contentEl.querySelectorAll('table').forEach((table, idx) => {
-    const headRow = table.querySelector('tr');
+    const headRow = table.querySelector('tr:not(.chg-removed)');  // a struck removed row is no header
     if (!headRow) return;
     const cells = [...headRow.children];
     if (cells.length < 2) return;

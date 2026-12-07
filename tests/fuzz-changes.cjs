@@ -51,7 +51,8 @@ function block() {
   if (r < 0.70) return { type: 'quote', paras: Array.from({ length: 1 + int(2) }, () => atoms(1, 9)) };
   if (r < 0.86) { const cols = 2 + int(3); return { type: 'table', cols, head: Array.from({ length: cols }, () => atoms(1, 2)), rows: Array.from({ length: 1 + int(4) }, () => row(cols)) }; }
   if (r < 0.95) return { type: 'code', lang: pick(['', 'js', 'text']), lines: Array.from({ length: 1 + int(4) }, () => Array.from({ length: 1 + int(5) }, () => pick(WORDS))) };
-  if (r < 0.985) return { type: 'mermaid', edges: Array.from({ length: 1 + int(4) }, edge) };
+  if (r < 0.975) return { type: 'html', rows: Array.from({ length: 1 + int(3) }, () => row(2)) };
+  if (r < 0.99) return { type: 'mermaid', edges: Array.from({ length: 1 + int(4) }, edge) };
   return { type: 'hr' };
 }
 function edge() { return pick(['A', 'B', 'C', 'D', 'E']) + ' --> ' + pick(['F', 'G', 'H', 'I']); }
@@ -65,6 +66,7 @@ function source(blocks, nl) {
     if (b.type === 'h') return '#'.repeat(b.level) + ' ' + b.a.join(' ');
     if (b.type === 'quote') return b.paras.map(p => '> ' + p.join(' ')).join(nl + '>' + nl);
     if (b.type === 'hr') return '---';
+    if (b.type === 'html') return '<table>' + nl + b.rows.map(r => '<tr style="background: #fee" onclick="x()">' + r.map(c => '<td class="ann-wrap">' + c.join(' ') + '</td>').join('') + '</tr>').join(nl) + nl + '</table>';
     if (b.type === 'mermaid') return '```mermaid' + nl + 'flowchart LR' + nl + b.edges.map(e => '  ' + e).join(nl) + nl + '```';
     if (b.type === 'code') return '```' + b.lang + nl + b.lines.map(l => l.join(' ')).join(nl) + nl + '```';
     if (b.type === 'list') {
@@ -95,6 +97,7 @@ function runs(b) {
   if (b.type === 'quote') return b.paras;
   if (b.type === 'list') return b.items.flatMap(it => [it.a].concat(it.kids.map(k => k.a)));
   if (b.type === 'table') return b.head.concat(b.rows.flat());
+  if (b.type === 'html') return b.rows.flat();
   return [];
 }
 
@@ -281,7 +284,11 @@ const server = createStaticServer();
         if (same !== (count === 0)) fails.push('count: text ' + (same ? 'unchanged' : 'changed') + ' but ' + count + ' changes');
         // old words neither lost nor doubled
         const multiset = (list) => tokens(list.join(' ')).sort().join(' ');
-        if (multiset(oldShown) !== multiset(base)) fails.push('old-text: the old words do not add up (lost or doubled)');
+        if (multiset(oldShown) !== multiset(base)) {
+          const tally = (list, sign, into) => { for (const t of tokens(list.join(' '))) into[t] = (into[t] || 0) + sign; return into; };
+          const off = Object.entries(tally(base, -1, tally(oldShown, 1, {}))).filter(([, n]) => n).map(([t, n]) => (n > 0 ? '+' : '') + n + ' ' + t);
+          fails.push('old-text: the old words do not add up (shown minus old: ' + off.join(', ') + ')');
+        }
         changesShown = true;
         render();  // back on: must not throw
         getSelection().removeAllRanges();

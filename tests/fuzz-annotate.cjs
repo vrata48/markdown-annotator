@@ -15,7 +15,7 @@ const root = path.resolve(__dirname, '..');
 const Core = require(path.join(root, 'annotator-core.js'));
 const Helpers = require(path.join(root, 'app-helpers.js'));
 const markdownit = require('markdown-it');
-const md = markdownit({ html: false, linkify: true, typographer: true });
+const md = markdownit({ html: true, linkify: true, typographer: true });
 Core.configureMd(md);
 
 let seed = Number(process.argv[2] || 1);
