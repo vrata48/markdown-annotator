@@ -18,7 +18,7 @@
         integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.1.0/dist/markdown-it.min.js"
         integrity="sha384-wLhprpjsmjc/XYIcF+LpMxd8yS1gss6jhevOp6F6zhiIoFK6AmHtm4bGKtehTani" crossorigin="anonymous"></script>
-<script src="app-helpers.js?v=8"></script>
+<script src="app-helpers.js?v=11"></script>
 <script src="annotator-core.js?v=20"></script>
 <!-- Mermaid ships as an ES module. Keep the loader external so the CSP can
      block inline scripts and event handlers in untrusted Markdown. -->
@@ -481,13 +481,39 @@ body.file-open #welcome { display: none; }
    of annotations to jump to. The document stays the source of truth. */
 #rail-ann { display: flex; flex-direction: column; gap: 2px; min-height: 0; flex-shrink: 1; }
 #rail-ann[hidden] { display: none; }
-#rail-ann-head { display: flex; align-items: center; gap: 4px; padding: 4px 4px 4px 10px; }
-#ann-nav-count { flex: 1; font-size: 12.5px; font-weight: 600; color: var(--ink-soft); white-space: nowrap; }
-#rail #rail-ann-head button {
-  width: 26px; height: 24px; padding: 0; justify-content: center; gap: 0;
+/* Both rail navigators share one row shape: name + position, then prev/next
+   (no icon: 184px does not fit one beside "Comments 12 / 15" and two arrows).
+   Unlabelled, two such rows stacked could not be told apart. */
+.rail-nav-row { display: flex; align-items: center; gap: 3px; padding-right: 2px; }
+#rail .rail-nav-row .rail-nav-label {
+  display: flex; align-items: center; gap: 6px; flex: 1; width: auto; min-width: 0;
+  padding: 7px 3px 7px 10px; font-size: 12.5px; font-weight: 600; color: var(--ink-soft); white-space: nowrap;
+}
+body:not(.rail-collapsed) #rail .rail-nav-label svg { display: none; }
+/* Collapsed, changes and comments are one group of two icons: one divider above it, none inside. */
+body.rail-collapsed #rail-chg:not([hidden]) + #rail-ann .rail-divider { display: none; }
+.rail-nav-label > span:first-of-type { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#rail .rail-nav-label .rail-nav-count { flex: none; margin-left: auto; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+#rail .rail-step {
+  width: 22px; height: 24px; padding: 0; justify-content: center; gap: 0; flex: none;
   border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink); font-size: 13px;
 }
-#rail #rail-ann-head button:hover, #rail #rail-ann-head button:focus-visible { background: var(--pen-wash); color: var(--pen); }
+#rail .rail-step svg { width: 13px; height: 13px; }
+#rail .rail-step:hover, #rail .rail-step:focus-visible { background: var(--pen-wash); color: var(--pen); }
+/* Changes since the last reload: the row's name is the toggle (the marks can
+   be hidden and shown again); prev/next only while they show. */
+#rail-chg { display: flex; flex-direction: column; gap: 2px; }
+#rail-chg[hidden], body.raw-mode #rail-chg, body:not(.file-open) #rail-chg { display: none; }
+#rail #btn-changes { position: relative; }
+#rail #btn-changes.on { color: var(--pen); }
+#rail-chg.off .rail-step { display: none; }
+#rail #btn-changes .rail-count { display: none; background: var(--ok); }
+body.rail-collapsed #rail #btn-changes .rail-count { display: block; }
+body.rail-collapsed #rail .rail-step { display: none; }
+body.rail-collapsed .rail-nav-row { padding-right: 0; }
+/* Collapsed, the Changes toggle is a square icon button like the rest (the
+   row's label padding would push its icon off-centre). */
+body.rail-collapsed #rail .rail-nav-row .rail-nav-label { flex: none; width: 38px; height: 38px; padding: 0; justify-content: center; gap: 0; }
 #ann-nav-list { display: flex; flex-direction: column; gap: 1px; overflow-y: auto; min-height: 0; max-height: 40vh; padding: 0 2px; }
 #rail #ann-nav-list button { gap: 7px; padding: 5px 8px; font-weight: 500; font-size: 12px; color: var(--ink); }
 #rail #ann-nav-list button:hover { background: var(--desk); }
@@ -979,6 +1005,49 @@ body.dragging::after {
 #disk-banner button:hover { background: var(--warn-bg); }
 #btn-disk-dismiss { border: none !important; background: none !important; font-size: 16px; padding: 2px 6px !important; }
 
+/* Changes since the last reload from disk (app.js: markChanges). Removed text
+   is generated content: it must not exist as DOM text, or the selection→source
+   mapping would look for words the source no longer has. */
+.content .chg-added, .content .chg-changed { box-shadow: -5px 0 0 var(--paper), -8px 0 0 var(--ok); }
+.content .chg-added { background: var(--ins-wash); }
+/* A bar would sit on the bullet: a list item colors its marker instead. */
+.content li.chg-added, .content li.chg-changed { box-shadow: none; }
+.content li.chg-added::marker, .content li.chg-changed::marker { color: var(--ok); font-weight: 700; }
+.content li.chg-removed { box-shadow: none; }
+.content td.chg-added, .content td.chg-changed, .content th.chg-added, .content th.chg-changed { box-shadow: inset 3px 0 0 var(--ok); }
+.chg-ins { background: var(--ins-wash); border-radius: 2px; box-shadow: 0 1.5px 0 var(--ok); }
+.chg-del { margin: 0 0.2em; user-select: none; }
+.chg-del::before, .chg-removed::before {
+  content: attr(data-del);
+  color: var(--red-pen);
+  background: var(--del-wash);
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  border-radius: 2px;
+}
+.content .chg-removed {
+  display: block; margin: 0.6em 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: none;
+  box-shadow: -5px 0 0 var(--paper), -8px 0 0 var(--red-pen);
+}
+/* A removed table row stays in its table: one struck cell across the row. */
+.content tr.chg-removed { display: table-row; margin: 0; box-shadow: none; white-space: normal; }
+.content tr.chg-removed::before { content: none; }
+.content tr.chg-removed > td { box-shadow: inset 3px 0 0 var(--red-pen); }
+.content tr.chg-removed > td::before {
+  content: attr(data-del); color: var(--red-pen); background: var(--del-wash);
+  text-decoration: line-through; text-decoration-thickness: 1.5px; border-radius: 2px;
+}
+.content tr.chg-current { outline-offset: -2px; }
+/* A changed diagram: the source lines that went (−) and came (+), above it. */
+.content .chg-source { margin: 0.8em 0 -0.4em; font: 12px/1.6 var(--font-mono); user-select: none; }
+.chg-line::before { white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 2px; padding: 0 4px; }
+.chg-line-del::before { content: '\2212  ' attr(data-del); color: var(--red-pen); background: var(--del-wash); text-decoration: line-through; }
+.chg-line-add::before { content: '+ ' attr(data-del); color: var(--ok); background: var(--ins-wash); }
+.content .chg-current { outline: 2px solid var(--pen); outline-offset: 5px; border-radius: 2px; }
+/* Around a table cell the outline stays inside it: outside, the table's
+   scroll wrapper clips it. */
+.content td.chg-current, .content th.chg-current { outline-offset: -2px; border-radius: 0; }
+
 /* Save status flash */
 #save-status {
   position: fixed;
@@ -1326,8 +1395,11 @@ body.view-mode #rendered-view .content { cursor: auto; }
     <g id="i-sun"><circle cx="9" cy="9" r="3.4"/><path d="M9 1.8v1.9M9 14.3v1.9M1.8 9h1.9M14.3 9h1.9M3.9 3.9l1.35 1.35M12.75 12.75l1.35 1.35M14.1 3.9l-1.35 1.35M5.25 12.75 3.9 14.1"/></g>
     <g id="i-github"><path d="M11.8 15.5v-2.2c0-.7-.2-1.2-.5-1.5 1.7-.2 3.4-.9 3.4-3.7 0-.8-.3-1.5-.8-2 .1-.2.4-1-.1-2 0 0-.6-.2-2.1.8a7 7 0 0 0-3.6 0c-1.5-1-2.1-.8-2.1-.8-.5 1-.2 1.8-.1 2-.5.5-.8 1.2-.8 2 0 2.8 1.7 3.5 3.4 3.7-.2.2-.4.6-.5 1.1-.4.2-1.5.5-2.2-.6-.4-.7-1.1-.8-1.1-.8"/><path d="M6.7 14.2c-.1.5-.1 1-.1 1.3"/></g>
     <g id="i-zap"><path d="M9.8 2.2 3.9 10h3.7l-1.4 5.8L12.1 8H8.4z"/></g>
+    <g id="i-diff"><path d="M5.5 5.5v7M2 9h7M2 15.5h7"/></g>
     <g id="i-comment"><path d="M3 3.5h12v8H8l-3.5 3v-3H3z"/></g>
     <g id="i-share"><circle cx="13.5" cy="4" r="2"/><circle cx="4.5" cy="9" r="2"/><circle cx="13.5" cy="14" r="2"/><path d="M6.3 8 11.7 5M6.3 10l5.4 3"/></g>
+    <g id="i-arrow-l"><path d="M14 9H4M8 5 4 9l4 4"/></g>
+    <g id="i-arrow-r"><path d="M4 9h10M10 5l4 4-4 4"/></g>
     <g id="i-chev-l"><path d="M11 4 6 9l5 5"/></g>
     <g id="i-chev-r"><path d="M7 4l5 5-5 5"/></g>
   </defs>
@@ -1349,12 +1421,20 @@ body.view-mode #rendered-view .content { cursor: auto; }
   <button id="btn-raw-toggle" title="Raw source: exact Markdown, read-only (Ctrl+Shift+E)" aria-label="Toggle raw source" aria-pressed="false"><svg viewBox="0 0 18 18"><use href="#i-code"/></svg><span>Raw source</span></button>
   <button id="btn-export" title="Export a clean copy (annotations removed)" aria-label="Export"><svg viewBox="0 0 18 18"><use href="#i-export"/></svg><span>Export</span></button>
   <button id="btn-share" title="Share this document for live annotation" aria-label="Share"><svg viewBox="0 0 18 18"><use href="#i-share"/></svg><span id="share-label">Share</span><span class="rail-count" id="share-count"></span></button>
+  <div id="rail-chg" hidden>
+    <div class="rail-divider"></div>
+    <div id="rail-chg-head" class="rail-nav-row">
+      <button id="btn-changes" class="rail-nav-label" type="button" aria-label="Toggle changes since the last reload" aria-pressed="true"><svg viewBox="0 0 18 18"><use href="#i-diff"/></svg><span>Changes</span><span id="changes-count" class="rail-nav-count"></span><span class="rail-count"></span></button>
+      <button id="changes-prev" class="rail-step" type="button" title="Previous change" aria-label="Previous change"><svg viewBox="0 0 18 18"><use href="#i-arrow-l"/></svg></button>
+      <button id="changes-next" class="rail-step" type="button" title="Next change" aria-label="Next change"><svg viewBox="0 0 18 18"><use href="#i-arrow-r"/></svg></button>
+    </div>
+  </div>
   <div id="rail-ann" hidden>
     <div class="rail-divider"></div>
-    <div id="rail-ann-head">
-      <span id="ann-nav-count" title="Annotations"></span>
-      <button id="ann-nav-prev" type="button" title="Previous annotation" aria-label="Previous annotation">&larr;</button>
-      <button id="ann-nav-next" type="button" title="Next annotation" aria-label="Next annotation">&rarr;</button>
+    <div id="rail-ann-head" class="rail-nav-row">
+      <span class="rail-nav-label" title="Comments and suggested edits"><span>Comments</span><span id="ann-nav-count" class="rail-nav-count"></span></span>
+      <button id="ann-nav-prev" class="rail-step" type="button" title="Previous annotation" aria-label="Previous annotation"><svg viewBox="0 0 18 18"><use href="#i-arrow-l"/></svg></button>
+      <button id="ann-nav-next" class="rail-step" type="button" title="Next annotation" aria-label="Next annotation"><svg viewBox="0 0 18 18"><use href="#i-arrow-r"/></svg></button>
     </div>
     <div id="ann-nav-list" role="list" aria-label="Annotations"></div>
     <button id="ann-nav-cycle" type="button" title="Next annotation" aria-label="Next annotation"><svg viewBox="0 0 18 18"><use href="#i-comment"/></svg><span></span><span class="rail-count"></span></button>
@@ -1504,6 +1584,6 @@ body.view-mode #rendered-view .content { cursor: auto; }
 </div>
 
 <script src="collab.js?v=12"></script>
-<script src="app.js?v=71"></script>
+<script src="app.js?v=78"></script>
 </body>
 </html>

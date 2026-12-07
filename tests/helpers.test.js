@@ -126,3 +126,35 @@ test('findInSource maps typographic ellipses and dashes back to the whole source
   const dash = Helpers.findInSource(src, 'a+b \u2014 done', '', '');
   assert.equal(src.slice(dash.start, dash.end), 'a+b -- done');
 });
+
+test('blockChanges reports reworded, new and removed blocks in document order', () => {
+  const before = ['Title', 'The quick brown fox jumps over the dog.', 'Gone paragraph here.', 'Tail'];
+  const after = ['Title', 'Brand new intro.', 'The quick red fox jumps over the lazy dog.', 'Tail'];
+  assert.deepEqual(Helpers.blockChanges(before, after), [
+    { type: 'add', b: 1 },
+    { type: 'change', a: 1, b: 2 },
+    { type: 'del', a: 2, before: 3 },
+  ]);
+  assert.deepEqual(Helpers.blockChanges(['a', 'b'], ['a', 'b']), []);
+  assert.deepEqual(Helpers.blockChanges(['a', 'old one'], ['a']), [{ type: 'del', a: 1, before: 1 }]);
+});
+
+test('wordChanges gives inserted ranges and removed text as offsets into the new text', () => {
+  const after = 'The quick red fox jumps.';
+  const { ins, del } = Helpers.wordChanges('The quick brown fox really jumps.', after);
+  assert.deepEqual(ins.map(r => after.slice(r[0], r[1])), ['red']);
+  assert.deepEqual(del, [
+    { at: after.indexOf('red'), text: 'brown' },
+    { at: after.indexOf('jumps'), text: 'really' },
+  ]);
+  assert.deepEqual(Helpers.wordChanges('same  text', 'same text'), { ins: [], del: [] });
+});
+
+test('blockChanges pairs an equal run of unrelated blocks in order', () => {
+  assert.deepEqual(Helpers.blockChanges(['Step', '2', 'ok'], ['Step', '3', 'ok']), [{ type: 'change', a: 1, b: 1 }]);
+});
+
+test('blockChanges pairs the unrelated block next to a resembling pair', () => {
+  assert.deepEqual(Helpers.blockChanges(['Copy data and indexes', '4 hours', 'end'], ['Copy tables and indexes', '5 days', 'end']),
+    [{ type: 'change', a: 0, b: 0 }, { type: 'change', a: 1, b: 1 }]);
+});

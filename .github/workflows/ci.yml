@@ -24,6 +24,8 @@ jobs:
         run: node tests/fuzz-annotate.cjs 1 2000 3
       - name: Run Chromium end-to-end tests
         run: node tests/browser-e2e.cjs
+      - name: Fuzz the changes-since-reload marks
+        run: node tests/fuzz-changes.cjs 1 400 3
       - name: Run relay protocol tests
         run: node --test relay/test/relay.test.cjs
       - name: Run shared-session end-to-end tests

@@ -204,6 +204,143 @@
     return groups;
   }
 
+  // ── Changes since the last reload ────────────────────────────────────────
+
+  // Longest-common-subsequence diff of two string arrays as an ordered list of
+  // {type: 'same'|'del'|'add', a, b} (a = index in `before`, b = in `after`).
+  // The shared head and tail are skipped first, so the quadratic table only
+  // covers the part that differs; past SEQ_DIFF_CELLS that part is reported
+  // as wholly replaced instead of freezing the page.
+  const SEQ_DIFF_CELLS = 6e6;
+  function seqDiff(before, after) {
+    const ops = [];
+    let head = 0;
+    const max = Math.min(before.length, after.length);
+    while (head < max && before[head] === after[head]) { ops.push({ type: 'same', a: head, b: head }); head++; }
+    let tail = 0;
+    while (tail < max - head && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
+    const n = before.length - head - tail, m = after.length - head - tail;
+    if (n && m && (n + 1) * (m + 1) <= SEQ_DIFF_CELLS) {
+      const w = m + 1;
+      const table = new Uint32Array((n + 1) * w);
+      for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+          table[i * w + j] = before[head + i] === after[head + j]
+            ? table[(i + 1) * w + j + 1] + 1
+            : Math.max(table[(i + 1) * w + j], table[i * w + j + 1]);
+        }
+      }
+      let i = 0, j = 0;
+      while (i < n && j < m) {
+        if (before[head + i] === after[head + j]) { ops.push({ type: 'same', a: head + i, b: head + j }); i++; j++; }
+        else if (table[(i + 1) * w + j] >= table[i * w + j + 1]) { ops.push({ type: 'del', a: head + i }); i++; }
+        else { ops.push({ type: 'add', b: head + j }); j++; }
+      }
+      for (; i < n; i++) ops.push({ type: 'del', a: head + i });
+      for (; j < m; j++) ops.push({ type: 'add', b: head + j });
+    } else {
+      for (let i = 0; i < n; i++) ops.push({ type: 'del', a: head + i });
+      for (let j = 0; j < m; j++) ops.push({ type: 'add', b: head + j });
+    }
+    for (let k = tail; k > 0; k--) ops.push({ type: 'same', a: before.length - k, b: after.length - k });
+    return ops;
+  }
+
+  // Words and single punctuation marks with their offsets; whitespace is not a
+  // token, so re-wrapped text compares equal.
+  function diffTokens(text) {
+    const out = [];
+    const re = /[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]/gu;
+    let m;
+    while ((m = re.exec(text))) out.push({ text: m[0], start: m.index, end: m.index + m[0].length });
+    return out;
+  }
+
+  function similarity(a, b) {
+    const ta = diffTokens(a).map(t => t.text), tb = diffTokens(b).map(t => t.text);
+    if (!ta.length || !tb.length) return 0;
+    const same = seqDiff(ta, tb).filter(op => op.type === 'same').length;
+    return 2 * same / (ta.length + tb.length);
+  }
+
+  // Block-level changes between two lists of block texts, in document order:
+  // {type: 'change', a, b} for a block that was reworded, 'add' {b} for a new
+  // one, 'del' {a} for one that is gone. Unchanged blocks are left out. Within
+  // a run of differences a new block is first paired with the removed block
+  // it still resembles. What lies between two such pairs is paired in order
+  // when it swaps N blocks for N others (a table cell going from "4 hours" to
+  // "5 days" shares no word, but it is that cell, changed); otherwise it is
+  // removals followed by additions.
+  function blockChanges(before, after) {
+    const out = [];
+    let dels = [], adds = [];
+    const flush = () => {
+      const anchors = [];  // [index in dels, index in adds] of resembling pairs
+      let d = 0;
+      adds.forEach((b, ai) => {
+        for (let k = d; k < dels.length; k++) {
+          if (similarity(before[dels[k]], after[b]) >= 0.4) { anchors.push([k, ai]); d = k + 1; break; }
+        }
+      });
+      anchors.push([dels.length, adds.length]);
+      let d0 = 0, a0 = 0;
+      for (const [dk, ak] of anchors) {
+        const gone = dels.slice(d0, dk), fresh = adds.slice(a0, ak);
+        if (gone.length === fresh.length) {
+          gone.forEach((a, i) => out.push({ type: 'change', a, b: fresh[i] }));
+        } else {
+          const at = fresh.length ? fresh[0] : (ak < adds.length ? adds[ak] : nextB);
+          for (const a of gone) out.push({ type: 'del', a, before: at });
+          for (const b of fresh) out.push({ type: 'add', b });
+        }
+        if (dk < dels.length) out.push({ type: 'change', a: dels[dk], b: adds[ak] });
+        d0 = dk + 1; a0 = ak + 1;
+      }
+      dels = []; adds = [];
+    };
+    // `before` on a removal = index of the new block it sat in front of
+    // (after.length when it was at the end).
+    let nextB = after.length;
+    const ops = seqDiff(before, after);
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (op.type === 'del') dels.push(op.a);
+      else if (op.type === 'add') adds.push(op.b);
+      else { nextB = op.b; flush(); }
+    }
+    nextB = after.length;
+    flush();
+    return out;
+  }
+
+  // Word-level changes inside one reworded block, as offsets into `after`:
+  // `ins` = [start, end) ranges of new text, `del` = {at, text} removed text
+  // and the offset it sat in front of.
+  function wordChanges(before, after) {
+    const ta = diffTokens(before), tb = diffTokens(after);
+    const ops = seqDiff(ta.map(t => t.text), tb.map(t => t.text));
+    const ins = [], del = [];
+    let i = 0;
+    while (i < ops.length) {
+      if (ops[i].type === 'same') { i++; continue; }
+      const type = ops[i].type;
+      let j = i;
+      while (j + 1 < ops.length && ops[j + 1].type === type) j++;
+      if (type === 'add') {
+        ins.push([tb[ops[i].b].start, tb[ops[j].b].end]);
+      } else {
+        // Sits before the next token of `after` that follows in the op list.
+        let at = after.length;
+        for (let k = j + 1; k < ops.length; k++) {
+          if (ops[k].type !== 'del') { at = tb[ops[k].b].start; break; }
+        }
+        del.push({ at, text: before.slice(ta[ops[i].a].start, ta[ops[j].a].end) });
+      }
+      i = j + 1;
+    }
+    return { ins, del };
+  }
+
   // ── Shared sessions (collab.js) ──────────────────────────────────────────
 
   // The single contiguous edit turning `before` into `after`, or null when
@@ -256,6 +393,9 @@
     annotationGroups,
     folderChildren,
     textDiff,
+    seqDiff,
+    blockChanges,
+    wordChanges,
     shareHash,
     parseShareHash,
     tagAuthor,

@@ -42,7 +42,7 @@ async function selectText(page, needle) {
     await page.locator('#btn-sample').click();
     await page.locator('body.file-open').waitFor();
     assert(await page.locator('#rail-ann:not([hidden])').count() === 1, 'sample did not expose annotation navigator');
-    assert((await page.locator('#ann-nav-count').textContent()).endsWith('/ 2'), 'sample annotation count is wrong');
+    assert((await page.locator('#ann-nav-count').textContent()).endsWith('/2'), 'sample annotation count is wrong');
     const sampleBrief = await page.evaluate(() => ({
       source: state.rawMarkdown.includes('<!-- markdown-annotator:review:start -->'),
       rendered: document.querySelector('#content').textContent.includes('Annotation review brief'),
@@ -189,6 +189,112 @@ async function selectText(page, needle) {
     }), 'card did not open above once there was room');
     await page.mouse.move(5, 5);
 
+    // Changes since the last reload: annotate, an outside writer (an LLM)
+    // rewrites the file, and the reload marks what is different — but a
+    // comment that went away is not a change.
+    const writeChanges = (text) => page.evaluate(async (content) => {
+      const opfs = await navigator.storage.getDirectory();
+      const handle = await opfs.getFileHandle('changes-e2e.md', { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(content);
+      await writable.close();
+      return handle;
+    }, text);
+    await writeChanges('# Plan\n\nThe quick brown fox jumps over the {== lazy ==}{>> really? <<} dog.\n\nThis paragraph goes away.\n\n- one\n- two\n\nUntouched {>> note <<}tail.\n\n| a | b |\n|---|---|\n| Copy data | 3 hours |');
+    await page.evaluate(async () => {
+      state.dirty = false;
+      const opfs = await navigator.storage.getDirectory();
+      await openHandle(await opfs.getFileHandle('changes-e2e.md'));
+    });
+    assert(await page.locator('#rail-chg').isHidden(), 'a freshly opened file showed changes');
+    await writeChanges('# Plan\n\nThe quick red fox jumps over the lazy dog.\n\n- one\n- two\n- three\n\nUntouched tail.\n\n| a | b |\n|---|---|\n| Copy data and indexes | 4 hours |\n\nA whole new ending.');
+    await page.evaluate(() => reloadFromDisk());
+    await page.locator('#rail-chg:not([hidden])').waitFor();
+    const marks = await page.evaluate(() => ({
+      count: document.querySelector('#changes-count').textContent,
+      changed: [...document.querySelectorAll('#content .chg-changed')].map(el => el.textContent),
+      ins: [...document.querySelectorAll('#content .chg-ins')].map(el => el.textContent),
+      del: [...document.querySelectorAll('#content .chg-del')].map(el => el.dataset.del),
+      removed: [...document.querySelectorAll('#content .chg-removed')].map(el => el.dataset.del),
+      added: [...document.querySelectorAll('#content .chg-added')].map(el => el.textContent.trim()),
+      text: document.querySelector('#content').textContent, cells: [...document.querySelectorAll('#content tr')].map(tr => tr.children.length).join(),
+    }));
+    assert(marks.count === '6', 'change count is off: ' + marks.count);
+    assert(marks.changed.join('|') === 'The quick red fox jumps over the lazy dog.|Copy data and indexes|4 hours' && marks.ins.join() === 'red,and indexes,4' && marks.del.join() === 'brown,3',
+      'word-level marks are off: ' + JSON.stringify(marks));
+    assert(marks.removed.join() === 'This paragraph goes away.' && marks.added.join('|') === 'three|A whole new ending.',
+      'block-level marks are off: ' + JSON.stringify(marks));
+    assert(marks.cells === '2,2', 'word marks broke the table: ' + marks.cells); assert(!marks.text.includes('brown') && !marks.text.includes('goes away'), 'removed text entered the DOM as text');
+    // Annotating right beside a change still lands in the source.
+    await selectText(page, 'fox');
+    await page.locator('#annotation-popup.visible').waitFor();
+    await page.locator('#annotation-input').fill('Still a fox');
+    await page.locator('#btn-ann-save').click();
+    assert(await page.evaluate(() => state.rawMarkdown.includes('red {== fox ==}{>> Still a fox <<} jumps')), 'annotation beside a change missed the source');
+    assert(await page.locator('#content .chg-ins').count() === 3, 'marks did not survive a re-render');
+    await page.locator('#changes-next').click();
+    assert(await page.locator('#content .chg-current').count() === 1, 'next change was not focused');
+    assert((await page.locator('#changes-count').textContent()) === '1/6', 'change position is off');
+    // The rail toggle hides the marks and brings them back.
+    await page.locator('#btn-changes').click();
+    assert(await page.locator('#rail-chg').isVisible() && await page.locator('#changes-next').isHidden() &&
+      await page.locator('#content [class*="chg-"]').count() === 0, 'hiding changes left marks behind');
+    await page.locator('#btn-changes').click();
+    assert(await page.locator('#content .chg-ins').count() === 3 && await page.locator('#btn-changes.on').count() === 1, 'changes did not come back');
+    // A page refresh is a reload too: the rewrite that happened meanwhile is
+    // marked against what the tab last had, and a second refresh keeps it.
+    await page.evaluate(() => saveFile());
+    await writeChanges('# Plan\n\nThe quick red fox leaps over the lazy dog.\n\nUntouched tail.');
+    for (const round of ['first', 'second']) {
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.locator('#rail-chg:not([hidden])').waitFor();
+      const afterRefresh = await page.evaluate(() => ({
+        ins: [...document.querySelectorAll('#content .chg-ins')].map(el => el.textContent).join(),
+        del: [...document.querySelectorAll('#content .chg-del')].map(el => el.dataset.del).join(),
+      }));
+      assert(afterRefresh.ins === 'leaps' && afterRefresh.del === 'jumps', 'changes were lost on the ' + round + ' page refresh: ' + JSON.stringify(afterRefresh));
+    }
+
+    // Mermaid diagrams: a changed one lists its changed source lines above
+    // the picture (its text is an SVG, there are no words to mark), a new and
+    // a removed one are marked as blocks, and all of them still draw.
+    await writeChanges('# Diagrams\n\n```mermaid\nflowchart LR\n  A --> B\n  B --> C\n```\n\nMiddle text.\n\n```mermaid\nflowchart TD\n  X --> Y\n```\n\nEnd.');
+    await page.evaluate(() => reloadFromDisk());
+    await writeChanges('# Diagrams\n\n```mermaid\nflowchart LR\n  A --> B\n  B --> D\n  D --> E\n```\n\nMiddle text.\n\nEnd.\n\n```mermaid\nflowchart LR\n  P --> Q\n```');
+    await page.evaluate(() => reloadFromDisk());
+    await page.locator('.mermaid.chg-changed svg').waitFor({ timeout: 15000 });
+    await page.locator('.mermaid.chg-added svg').waitFor({ timeout: 15000 });
+    const diagrams = await page.evaluate(() => ({
+      count: document.querySelector('#changes-count').textContent,
+      gone: [...document.querySelectorAll('#content .chg-source .chg-line-del')].map(el => el.dataset.del).join('|'),
+      came: [...document.querySelectorAll('#content .chg-source .chg-line-add')].map(el => el.dataset.del).join('|'),
+      sourceFirst: document.querySelector('#content .chg-source').nextElementSibling.matches('.mermaid.chg-changed'),
+      removed: [...document.querySelectorAll('#content .chg-removed')].map(el => el.dataset.del).join('|'),
+      wordMarks: document.querySelectorAll('#content .mermaid .chg-ins, #content .mermaid .chg-del').length,
+      errors: document.querySelectorAll('#content .mermaid-error').length,
+      drawn: document.querySelector('#content .mermaid.chg-changed svg').textContent.includes('E'),
+      text: document.querySelector('#content').textContent,
+    }));
+    assert(diagrams.count === '3', 'diagram change count is off: ' + diagrams.count);
+    assert(diagrams.gone === 'B --> C' && diagrams.came === 'B --> D|D --> E' && diagrams.sourceFirst, 'changed diagram source lines are off: ' + JSON.stringify(diagrams));
+    assert(diagrams.removed === 'flowchart TD\n  X --> Y', 'removed diagram is off: ' + JSON.stringify(diagrams.removed));
+    assert(diagrams.wordMarks === 0 && diagrams.errors === 0 && diagrams.drawn, 'a marked diagram did not draw cleanly: ' + JSON.stringify(diagrams));
+    assert(!diagrams.text.includes('B --> C') && !diagrams.text.includes('X --> Y'), 'removed diagram source entered the DOM as text');
+    // Still annotatable, and the marks follow the toggle.
+    await page.locator('.mermaid.chg-changed').click();
+    await page.locator('#annotation-popup.visible').waitFor();
+    await page.locator('#btn-ann-cancel').click();
+    await page.locator('#btn-changes').click();
+    assert(await page.locator('#content .chg-source').count() === 0, 'hiding changes left the diagram source lines');
+    await page.waitForFunction(() => document.querySelectorAll('#content .mermaid svg').length === 2, null, { timeout: 15000 });
+    await page.locator('#btn-changes').click();
+    await page.locator('.mermaid.chg-changed svg').waitFor({ timeout: 15000 });
+    // A rewrite that breaks the diagram: the error shows, marked as changed.
+    await writeChanges('# Diagrams\n\n```mermaid\nflowchart LR\n  A -->\n```\n\nMiddle text.\n\nEnd.\n\n```mermaid\nflowchart LR\n  P --> Q\n```');
+    await page.evaluate(() => reloadFromDisk());
+    await page.locator('.mermaid.mermaid-error.chg-changed').waitFor({ timeout: 15000 });
+    assert(await page.locator('#content .chg-source .chg-line').count() === 4, 'broken diagram lost its source lines');
+
     await page.evaluate(() => {
       state.rawMarkdown = '```mermaid\nflowchart LR\n  A --> B\n```';
       state.dirty = false;
@@ -207,6 +313,7 @@ async function selectText(page, needle) {
         const opfs = await navigator.storage.getDirectory();
         await opfs.removeEntry('browser-e2e.md');
         await opfs.removeEntry('sample-e2e.md');
+        await opfs.removeEntry('changes-e2e.md');
       } catch (_) {}
       await new Promise(resolve => {
         const req = indexedDB.deleteDatabase('md-annotator');

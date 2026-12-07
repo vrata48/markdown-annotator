@@ -10,6 +10,7 @@ const state = {
   sample: false,      // in-memory onboarding document; first save asks for a file
   diskMoved: false,   // the on-disk version changed under us (survives banner dismissal)
   mode: 'annotate',   // 'annotate' | 'view' | 'raw'
+  changeBase: null,   // the source before the last reload from disk; rendered changes are marked against it
 };
 
 const FS_SUPPORTED = typeof window.showOpenFilePicker === 'function';
@@ -159,6 +160,14 @@ async function openHandle(handle, opts) {
   if (!await leaveSharedSession('You are in a shared session. Leave it and open this file?')) return;
   cancelAutoSave();  // the user just chose to discard — a pending timer must not save
   discardPendingEdits();
+  // The same file coming back into this tab (a page refresh, or reopened from
+  // recents after one) is a reload: what the tab last knew is the comparison.
+  const known = readSourceRecord();
+  let sameFile = false;
+  try {
+    const prev = known && await fetchSession();
+    sameFile = !!(prev && prev.handle && await prev.handle.isSameEntry(handle));
+  } catch (_) {}
   try {
     // Read-only here: asking for readwrite at open time makes Chrome show a
     // confusing "Save changes to file?" prompt. Write access is requested on
@@ -189,6 +198,8 @@ async function openHandle(handle, opts) {
     autoSaveBlocked = false;
     clearUndo();
     render({ fresh: true });
+    if (sameFile) restoreChanges(known);
+    rememberSource();
     recordRecent({ handle, name: handle.name });
     startWatch();
     // Refresh restores this tab's file silently; a fresh tab (no tab id in
@@ -258,13 +269,16 @@ async function reloadFromDisk() {
 async function adoptDiskCopy(file) {
   cancelAutoSave();  // a pending save must not race the reload it would undo
   discardPendingEdits();
+  const before = state.rawMarkdown;
   state.rawMarkdown = await file.text();
+  noteReload(before);
   state.dirty = false;
   state.diskMoved = false;
   state.lastModified = file.lastModified;
   clearUndo();
   hideDiskBanner();
   render();  // may refresh the generated brief, which leaves the document dirty
+  rememberSource();
   if (Collab.active) Collab.pushDisk();
   if (state.dirty) scheduleAutoSave();
   updateToolbar();
@@ -293,10 +307,13 @@ async function checkDiskChange() {
     } else if (!state.dirty && getAutoReload()) {
       // Opted in and no local changes — pick up the new content silently.
       discardPendingEdits();
+      const before = state.rawMarkdown;
       state.rawMarkdown = await file.text();
+      noteReload(before);
       state.lastModified = file.lastModified;
       clearUndo();
       render();
+      rememberSource();
       showNotice('File changed on disk — reloaded');
     } else {
       state.lastModified = file.lastModified;
@@ -886,6 +903,7 @@ async function saveFile(opts) {
     // Only clear dirty if nothing changed while the write was in flight.
     if (state.rawMarkdown === content) {
       state.dirty = false;
+      rememberSource();
       updateToolbar();
     } else {
       scheduleAutoSave();  // more edits arrived mid-write — pick them up too
@@ -934,6 +952,8 @@ async function closeFile() {
   hideEditPopup();
   hideDiskBanner();
   contentEl.innerHTML = '';
+  clearChanges();
+  rememberSource();  // no file: forgets the comparison
   updateAnnotationNavigator();
   setMode('annotate');
   if (folder) { folder.currentPath = null; renderFileSidebar(); }
@@ -952,7 +972,7 @@ let annotationNavIndex = -1;
 function renderAnnotationNavigatorText() {
   const item = annotationNavGroups[annotationNavIndex];
   if (!item) return;
-  $('#ann-nav-count').textContent = (annotationNavIndex + 1) + ' / ' + annotationNavGroups.length;
+  $('#ann-nav-count').textContent = (annotationNavIndex + 1) + '/' + annotationNavGroups.length;
   $('#ann-nav-cycle .rail-count').textContent = String(annotationNavGroups.length);
   $('#ann-nav-cycle').title = 'Next annotation (' + (annotationNavIndex + 1) + ' / ' + annotationNavGroups.length + ')';
   [...$('#ann-nav-list').children].forEach((button, index) => {
@@ -1029,6 +1049,283 @@ function updateAnnotationNavigator() {
   });
 }
 
+// Markdown source → the HTML of the rendered view.
+function renderHtml(source) {
+  const renderSource = Core.removeReviewBrief(source);
+  const { preprocessed, placeholders } = Core.preprocessCriticMarkup(renderSource);
+  let rendered = md.render(preprocessed);
+  // Swap placeholders back to annotation HTML after markdown-it is done,
+  // so table/block parsing isn't broken by inline annotation spans.
+  for (const e of placeholders) {
+    rendered = rendered.split(e.placeholder).join(Core.annHtml(md, e));
+  }
+  return rendered.replace(/<p>\s*<\/p>/g, '');
+}
+
+// ── Changes since the last reload ──────────────────────────
+// The annotate → LLM rewrites the file → review loop: every reload from disk
+// keeps the source it replaced (state.changeBase), and each render marks what
+// differs from it — a bar beside new and reworded blocks, new words washed
+// green, removed words and blocks struck in red. The comparison runs on the
+// *rendered text* of both versions with annotation chrome left out, so
+// comments coming and going are not changes; only the document's words are.
+// Removed text is drawn by CSS from a data attribute (::before) and never
+// enters the DOM as text: the Range-based selection→source mapping must not
+// see words the source no longer has.
+const CHG_SKIP = '.ann-comment-badge, .ann-edit-controls, button';
+let changeBaseUnits = null;  // [{text, tag}] of state.changeBase, built on first use
+let changeEls = [];
+let changeIndex = -1;
+let changeCount = 0;
+let changesShown = true;     // the rail toggle: hiding the marks keeps the comparison
+
+function noteReload(before) {
+  if (before === state.rawMarkdown) return;  // touched, not changed: keep the earlier comparison
+  state.changeBase = before;
+  changeBaseUnits = null;
+  changeIndex = -1;
+  changesShown = true;
+}
+
+// A page refresh must not lose the comparison — it is how many people pick up
+// an outside rewrite. sessionStorage (per tab, survives refresh) keeps the
+// source this tab last loaded or saved and the current comparison base;
+// openHandle hands both back when the same file returns to the tab.
+const SOURCE_KEY = 'changes-source';
+function rememberSource() {
+  try {
+    if (!state.fileHandle) { sessionStorage.removeItem(SOURCE_KEY); return; }
+    sessionStorage.setItem(SOURCE_KEY, JSON.stringify({ loaded: state.rawMarkdown, base: state.changeBase }));
+  } catch (_) {
+    // Over quota (a huge document): better no comparison than a stale one.
+    try { sessionStorage.removeItem(SOURCE_KEY); } catch (_) {}
+  }
+}
+function readSourceRecord() {
+  try { return JSON.parse(sessionStorage.getItem(SOURCE_KEY)); } catch (_) { return null; }
+}
+function restoreChanges(known) {
+  if (!known || typeof known.loaded !== 'string') return;
+  // The brief is regenerated on every render, so it is no difference.
+  const body = (text) => Core.removeReviewBrief(text);
+  if (body(known.loaded) !== body(state.rawMarkdown)) noteReload(known.loaded);
+  else if (typeof known.base === 'string') noteReload(known.base);
+  else return;
+  render();
+}
+
+function clearChanges() {
+  state.changeBase = null;
+  changeBaseUnits = null;
+  changeEls = [];
+  changeIndex = -1;
+  changeCount = 0;
+  updateChangesRail();
+}
+
+// The blocks compared one by one: paragraphs, headings, code blocks, list
+// items (without their nested lists, which are items of their own), table
+// cells. A cell, not a row: word marks must never cross from one cell into
+// the next (a wrapper around the whitespace between two <td> becomes a stray
+// cell of its own).
+function changeUnits(root) {
+  const out = [];
+  (function walk(el) {
+    for (const child of el.children) {
+      if (/^(UL|OL|BLOCKQUOTE|TABLE|THEAD|TBODY|TR|DL)$/.test(child.tagName)) { walk(child); continue; }
+      out.push(child);
+      if (child.tagName === 'LI') {
+        for (const sub of child.children) if (/^(UL|OL)$/.test(sub.tagName)) walk(sub);
+      }
+    }
+  })(root);
+  return out;
+}
+
+function unitTextNodes(unit) {
+  const nodes = [];
+  const walker = unit.ownerDocument.createTreeWalker(unit, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      if (n.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+      if (n.matches(CHG_SKIP) || (unit.tagName === 'LI' && /^(UL|OL)$/.test(n.tagName))) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_SKIP;
+    },
+  });
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  return nodes;
+}
+
+const changeKey = (text) => text.replace(/\s+/g, ' ').trim();
+
+function markChanges() {
+  changeEls = [];
+  changeCount = 0;
+  if (state.changeBase != null) {
+    if (!changeBaseUnits) {
+      // DOMParser: an inert document, so the old version's images never load.
+      const doc = new DOMParser().parseFromString(renderHtml(state.changeBase), 'text/html');
+      const rows = new Map();  // a cell's row, so the cells of a removed row are shown as one
+      const rowOf = (el) => {
+        if (!/^T[DH]$/.test(el.tagName)) return null;
+        if (!rows.has(el.parentElement)) rows.set(el.parentElement, rows.size);
+        return rows.get(el.parentElement);
+      };
+      changeBaseUnits = changeUnits(doc.body)
+        .map(el => ({ tag: el.tagName, row: rowOf(el), pre: el.matches('pre, .mermaid'), text: unitTextNodes(el).map(n => n.data).join('') }))
+        .filter(u => u.text.trim());
+    }
+    const units = changeUnits(contentEl)
+      .map(el => { const nodes = unitTextNodes(el); return { el, nodes, text: nodes.map(n => n.data).join('') }; })
+      .filter(u => u.text.trim());
+    const changes = Helpers.blockChanges(changeBaseUnits.map(u => changeKey(u.text)), units.map(u => changeKey(u.text)));
+    const items = [];
+    for (const c of changes) {
+      const old = c.type === 'del' ? changeBaseUnits[c.a] : null;
+      const last = items[items.length - 1];
+      if (old && old.row != null && last && last.type === 'del' && last.row === old.row && last.before === c.before) last.texts.push(old.text);
+      else items.push(old ? { type: 'del', tag: old.tag, row: old.row, pre: old.pre, before: c.before, texts: [old.text] } : c);
+    }
+    changeCount = items.length;
+    for (const c of changesShown ? items : []) {
+      if (c.type === 'del') { changeEls.push(insertRemoved(c, units[c.before], units[c.before - 1])); continue; }
+      const unit = units[c.b];
+      unit.el.classList.add(c.type === 'add' ? 'chg-added' : 'chg-changed');
+      if (c.type === 'change' && unit.el.matches('.mermaid')) markDiagram(unit, changeBaseUnits[c.a].text);
+      else if (c.type === 'change') markWords(unit, changeBaseUnits[c.a].text);
+      changeEls.push(unit.el);
+    }
+  }
+  updateChangesRail();
+}
+
+// A block the new version no longer has, shown where it used to be.
+function insertRemoved(old, next, prev) {
+  // A list item stays in its list: in front of the item that followed it, or
+  // behind the one before it when it was the last.
+  const text = old.pre ? old.texts[0].trimEnd() : old.texts.map(changeKey).join(' | ');
+  if (old.row != null) {
+    // A whole row that is gone goes back between the rows of its table.
+    const bodyRow = (unit) => unit && /^T[DH]$/.test(unit.el.tagName) && unit.el.parentElement.parentElement.tagName === 'TBODY' ? unit.el.parentElement : null;
+    const below = bodyRow(next) && !next.el.previousElementSibling ? bodyRow(next) : null;
+    const above = !below && bodyRow(prev) && !prev.el.nextElementSibling ? bodyRow(prev) : null;
+    if (below || above) {
+      const tr = document.createElement('tr');
+      tr.className = 'chg-removed';
+      tr.title = 'Removed';
+      const td = tr.appendChild(document.createElement('td'));
+      td.colSpan = (below || above).children.length;
+      tr.dataset.del = td.dataset.del = text;
+      if (below) below.before(tr); else above.after(tr);
+      return tr;
+    }
+  }
+  const isItem = (unit) => old.tag === 'LI' && unit && unit.el.tagName === 'LI';
+  const asItem = isItem(next) || isItem(prev);
+  const ghost = document.createElement(asItem ? 'li' : 'div');
+  ghost.className = 'chg-removed';
+  ghost.dataset.del = text;
+  ghost.title = 'Removed';
+  if (isItem(next)) next.el.before(ghost);
+  else if (asItem) prev.el.after(ghost);
+  else if (!next) contentEl.appendChild(ghost);
+  else {
+    // Never inside a list or a table: step out to the block that holds them.
+    let at = next.el;
+    while (at.parentElement !== contentEl && /^(UL|OL|LI|TABLE|THEAD|TBODY|TR)$/.test(at.parentElement.tagName)) at = at.parentElement;
+    at.before(ghost);
+  }
+  return ghost;
+}
+
+// A diagram is drawn from its source, so words cannot be marked in it: the
+// source lines that went and came are listed above the picture instead
+// (generated content again, never DOM text).
+function markDiagram(unit, oldText) {
+  const lines = (text) => text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const before = lines(oldText), after = lines(unit.text);
+  const box = document.createElement('div');
+  box.className = 'chg-source';
+  box.title = 'Changed lines of the diagram source';
+  for (const op of Helpers.seqDiff(before, after)) {
+    if (op.type === 'same') continue;
+    const line = box.appendChild(document.createElement('div'));
+    line.className = 'chg-line ' + (op.type === 'del' ? 'chg-line-del' : 'chg-line-add');
+    line.dataset.del = op.type === 'del' ? before[op.a] : after[op.b];
+  }
+  unit.el.before(box);
+}
+
+// Word-level marks inside one reworded block. Applied back to front, so the
+// offsets of the marks still to come stay valid while text nodes are split.
+function markWords(unit, oldText) {
+  if (!unit.nodes.length) return;
+  const { ins, del } = Helpers.wordChanges(oldText, unit.text);
+  const starts = [];
+  let total = 0;
+  for (const n of unit.nodes) { starts.push(total); total += n.data.length; }
+  const marks = ins.map(r => ({ at: r[0], end: r[1] })).concat(del);
+  // At the same offset the insertion is wrapped first and the removal then
+  // lands in front of it: old words, then the new ones.
+  marks.sort((a, b) => b.at - a.at || (a.text != null) - (b.text != null));
+  for (const mark of marks) {
+    if (mark.text == null) {
+      for (let k = unit.nodes.length - 1; k >= 0; k--) {
+        const node = unit.nodes[k];
+        const from = Math.max(mark.at, starts[k]) - starts[k];
+        const to = Math.min(mark.end - starts[k], node.data.length);
+        if (from >= to) continue;
+        if (to < node.data.length) node.splitText(to);
+        const part = from > 0 ? node.splitText(from) : node;
+        const span = document.createElement('span');
+        span.className = 'chg-ins';
+        part.before(span);
+        span.appendChild(part);
+      }
+    } else {
+      let k = unit.nodes.length - 1;
+      while (k > 0 && starts[k] > mark.at) k--;
+      const node = unit.nodes[k];
+      const local = mark.at - starts[k];
+      const span = document.createElement('span');
+      span.className = 'chg-del';
+      span.dataset.del = mark.text;
+      // A node already wrapped as new text: the removal goes beside the wrap.
+      const wrapped = node.parentNode.classList.contains('chg-ins') ? node.parentNode : null;
+      if (local <= 0) (wrapped || node).before(span);
+      else if (local >= node.data.length) (wrapped || node).after(span);
+      else node.splitText(local).before(span);
+    }
+  }
+}
+
+function updateChangesRail() {
+  const rail = $('#rail-chg');
+  rail.hidden = !changeCount;
+  rail.classList.toggle('off', !changesShown);
+  const btn = $('#btn-changes');
+  btn.classList.toggle('on', changesShown);
+  btn.setAttribute('aria-pressed', String(changesShown));
+  btn.title = (changesShown ? 'Hide' : 'Show') + ' what changed since the last reload';
+  btn.querySelector('.rail-count').textContent = String(changeCount);
+  if (changeIndex >= changeEls.length) changeIndex = -1;
+  $('#changes-count').textContent = String(changeCount);
+}
+
+function focusChange(step) {
+  if (!changeEls.length) return;
+  if (changeIndex < 0) changeIndex = step > 0 ? 0 : changeEls.length - 1;
+  else changeIndex = (changeIndex + step + changeEls.length) % changeEls.length;
+  contentEl.querySelectorAll('.chg-current').forEach(el => el.classList.remove('chg-current'));
+  const el = changeEls[changeIndex];
+  el.classList.add('chg-current');
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('#changes-count').textContent = (changeIndex + 1) + '/' + changeEls.length;
+}
+
+$('#changes-prev').addEventListener('click', () => focusChange(-1));
+$('#changes-next').addEventListener('click', () => focusChange(1));
+$('#btn-changes').addEventListener('click', () => { changesShown = !changesShown; changeIndex = -1; render(); });
+
 // Re-renders keep the reader's place (annotating must not jump the page);
 // opening a *different* document passes {fresh: true} to start at the top.
 function render(opts) {
@@ -1052,16 +1349,9 @@ function render(opts) {
   // The brief is for source consumers (especially an LLM); the app already has
   // its compact annotation navigator, so hiding it here avoids duplicated text
   // and prevents users from accidentally annotating generated metadata.
-  const renderSource = Core.removeReviewBrief(state.rawMarkdown);
-  const { preprocessed, placeholders } = Core.preprocessCriticMarkup(renderSource);
-  let rendered = md.render(preprocessed);
-  // Swap placeholders back to annotation HTML after markdown-it is done,
-  // so table/block parsing isn't broken by inline annotation spans.
-  for (const e of placeholders) {
-    rendered = rendered.split(e.placeholder).join(Core.annHtml(md, e));
-  }
-  rendered = rendered.replace(/<p>\s*<\/p>/g, '');
-  contentEl.innerHTML = rendered;
+  if (fresh) clearChanges();  // another document: nothing to compare against
+  contentEl.innerHTML = renderHtml(state.rawMarkdown);
+  markChanges();
   renderedView.scrollTop = scrollTop;
 
   contentEl.querySelectorAll('.ann-delete').forEach(btn => {
