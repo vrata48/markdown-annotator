@@ -283,6 +283,44 @@ async function selectText(page, needle) {
     assert(await page.evaluate(() => getComputedStyle(document.querySelector('#content tr')).backgroundColor === 'rgb(255, 238, 238)' &&
       document.querySelectorAll('#content td .ann-wrap').length === 1), 'annotating an HTML cell broke its row');
 
+    // A word in an HTML cell maps to that cell — not to the same word in
+    // prose, in an attribute or a link address — and identical sections are
+    // told apart by which occurrence was selected.
+    const section = (n) => '## [DEPM-' + n + '](https://x.test/DEPM-' + n + ') EPM plan\n\nJira: Open\n\n<table>\n<tr><th>Branch</th><th>Who</th></tr>\n' +
+      '<tr style="background-color: #fee"><td><code title="dev/DEPM-7-rename">dev/DEPM-7</code></td><td><span title="EPM team">EPM</span></td></tr>\n' +
+      '<tr><td><code title="dev/DEPM-7-rename">dev/DEPM-7</code></td><td><span title="EPM team">EPM</span></td></tr>\n</table>\n';
+    await writeChanges('# EPM report\n\n' + section(1) + '\n' + section(1) + '\nEnd.');
+    await page.evaluate(() => reloadFromDisk());
+    await page.locator('#content table').first().waitFor();
+    const mapped = await page.evaluate(() => {
+      const walker = document.createTreeWalker(document.querySelector('#content'), NodeFilter.SHOW_TEXT);
+      const out = [];
+      let node;
+      while ((node = walker.nextNode())) {
+        for (const word of ['EPM', 'Open']) {
+          for (let at = node.data.indexOf(word); at !== -1; at = node.data.indexOf(word, at + 1)) {
+            const range = document.createRange();
+            range.setStart(node, at);
+            range.setEnd(node, at + word.length);
+            getSelection().removeAllRanges();
+            getSelection().addRange(range);
+            const m = mapSelectionRange(getSelectionContext());
+            const before = m ? state.rawMarkdown.slice(0, m.start) : '';
+            out.push({ word, start: m ? m.start : -1, text: m ? state.rawMarkdown.slice(m.start, m.end) : null,
+              hidden: before.lastIndexOf('<') > before.lastIndexOf('>') || before.lastIndexOf('](') > before.lastIndexOf(')') });
+          }
+        }
+      }
+      getSelection().removeAllRanges();
+      return out;
+    });
+    for (const word of ['EPM', 'Open']) {
+      const hits = mapped.filter(h => h.word === word);
+      assert(hits.length === (word === 'EPM' ? 13 : 2), word + ': unexpected number of rendered occurrences: ' + hits.length);
+      assert(hits.every((h, i) => h.text === word && !h.hidden && (i === 0 || h.start > hits[i - 1].start)),
+        word + ' selections did not map to their own place in the source: ' + JSON.stringify(hits));
+    }
+
     // Mermaid diagrams: a changed one lists its changed source lines above
     // the picture (its text is an SVG, there are no words to mark), a new and
     // a removed one are marked as blocks, and all of them still draw.

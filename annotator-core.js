@@ -699,6 +699,30 @@
     return out + text(html.slice(last));
   }
 
+  // Where the source holds markup the reader never sees: comments, listed
+  // tags and link addresses, as sorted [start, end) pairs. Selection→source
+  // matching must neither land inside one (an attribute value, a URL) nor
+  // count it as surrounding text.
+  function hiddenRanges(source) {
+    const ranges = [];
+    let m;
+    HTML_TAG_RE.lastIndex = 0;
+    while ((m = HTML_TAG_RE.exec(source))) {
+      const name = (m[1] || m[2] || '').toLowerCase();
+      if (!name || HTML_TAGS.has(name)) ranges.push([m.index, m.index + m[0].length]);
+    }
+    const link = /]\((?:[^()\n]|\([^()\n]*\))*\)/g;
+    while ((m = link.exec(source))) ranges.push([m.index + 1, m.index + m[0].length]);
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const r of ranges) {
+      const top = merged[merged.length - 1];
+      if (top && r[0] < top[1]) top[1] = Math.max(top[1], r[1]);
+      else merged.push(r);
+    }
+    return merged;
+  }
+
   // Shared renderer config: the mermaid fence, and raw HTML through sanitizeHtml
   // (only reached when the instance was created with html: true).
   function configureMd(md) {
@@ -1059,6 +1083,7 @@
     annHtml,
     configureMd,
     sanitizeHtml,
+    hiddenRanges,
     renderAnnotated,
     stripAnnotationHtml,
     normalizeHtml,

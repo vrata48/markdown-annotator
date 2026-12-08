@@ -158,3 +158,37 @@ test('blockChanges pairs the unrelated block next to a resembling pair', () => {
   assert.deepEqual(Helpers.blockChanges(['Copy data and indexes', '4 hours', 'end'], ['Copy tables and indexes', '5 days', 'end']),
     [{ type: 'change', a: 0, b: 0 }, { type: 'change', a: 1, b: 1 }]);
 });
+
+test('source mapping skips hidden markup and ignores it as context', () => {
+  const Core = require('../annotator-core.js');
+  const src = '## Leveraging GenAI in EPM SDLC\n\n<table>\n' +
+    '<tr style="background: #fee"><td><code title="dev/DEPM-1-olap">dev/DEPM-1</code></td><td><span title="EPM team">EPM</span></td></tr>\n' +
+    '</table>\n\nSee [DEPM-1](https://x.test/DEPM-1) for more.';
+  const hidden = Core.hiddenRanges(src);
+  const at = (needle, from) => src.indexOf(needle, from || 0);
+  // The reviewer cell: rendered context runs across cells, with no tags.
+  const cell = Helpers.findInSource(src, 'EPM', 'dev/DEPM-1', '\n\nSee DEPM-1 for more.', hidden);
+  assert.equal(cell.start, at('>EPM<') + 1);
+  // Inside "dev/DEPM-1": the visible text, never the title attribute.
+  const branch = Helpers.findInSource(src, 'EPM', 'dev/D', '-1EPM', hidden);
+  assert.equal(branch.start, at('>dev/DEPM-1<') + 6);
+  // Link text, never the address.
+  const link = Helpers.findInSource(src, 'EPM', 'See D', '-1 for more.', hidden);
+  assert.equal(link.start, at('[DEPM-1]') + 2);
+  // Text that exists only inside hidden markup is not found at all.
+  assert.equal(Helpers.findInSource(src, 'x.test', '', '', hidden), null);
+  assert.equal(Helpers.findInSource(src, 'team', '', '', hidden), null);
+});
+
+test('source mapping tells identical sections apart by occurrence', () => {
+  const block = 'Jira: Open\nFeature build: none since 13 Nov.\n\n';
+  const src = block + block + block;
+  const pick = (nth) => Helpers.findInSource(src, 'Nov', 'Feature build: none since 13 ', '.', [], nth).start;
+  assert.deepEqual([pick(0), pick(1), pick(2)], [0, 1, 2].map(i => i * block.length + block.indexOf('Nov')));
+});
+
+test('hiddenRanges lists comments, listed tags and link addresses only', () => {
+  const Core = require('../annotator-core.js');
+  const src = 'a <b>x</b> <angle> <!-- c --> [t](http://u/(v)) end';
+  assert.deepEqual(Core.hiddenRanges(src).map(r => src.slice(r[0], r[1])), ['<b>', '</b>', '<!-- c -->', '(http://u/(v))']);
+});

@@ -1703,8 +1703,13 @@ function markDirty() {
 }
 
 // ── Source mapping ──────────────────────────────────────────
-function findInSource(selectedText, beforeCtx, afterCtx) {
-  return Helpers.findInSource(state.rawMarkdown, selectedText, beforeCtx, afterCtx);
+let hiddenFor = null, hiddenRanges = [];  // the source's HTML tags, found once per source
+function findInSource(selectedText, beforeCtx, afterCtx, nth) {
+  if (hiddenFor !== state.rawMarkdown) {
+    hiddenFor = state.rawMarkdown;
+    hiddenRanges = Core.hiddenRanges(hiddenFor);
+  }
+  return Helpers.findInSource(state.rawMarkdown, selectedText, beforeCtx, afterCtx, hiddenRanges, nth);
 }
 
 // ── Undo (Ctrl+Z) — snapshots of the source before each mutation ──
@@ -1766,14 +1771,18 @@ function getSelectionContext() {
   const preRange = document.createRange();
   preRange.setStartBefore(contentEl);
   preRange.setEnd(range.startContainer, range.startOffset);
-  const beforeCtx = preRange.toString().slice(-80);
+  const pre = preRange.toString();
+  const beforeCtx = pre.slice(-80);
+  // Which occurrence this is: the tie-break for identical surroundings.
+  let nth = 0;
+  for (let at = pre.indexOf(text); at !== -1; at = pre.indexOf(text, at + 1)) nth++;
 
   const postRange = document.createRange();
   postRange.setStart(range.endContainer, range.endOffset);
   postRange.setEndAfter(contentEl);
   const afterCtx = postRange.toString().slice(0, 80);
 
-  return { text, beforeCtx, afterCtx, rect: range.getBoundingClientRect() };
+  return { text, beforeCtx, afterCtx, nth, rect: range.getBoundingClientRect() };
 }
 
 // True only if the click landed on an actual text glyph (not padding, blank
@@ -1868,7 +1877,7 @@ function positionPopup(el, rect) {
 function mapSelectionRange(selCtx) {
   const { text, beforeCtx, afterCtx } = selCtx;
   if (!text.includes('\t')) {
-    const single = findInSource(text, beforeCtx, afterCtx);
+    const single = findInSource(text, beforeCtx, afterCtx, selCtx.nth);
     if (single) return { start: single.start, end: single.end };
   }
   const flat = text.replace(/\t/g, ' ');

@@ -127,9 +127,47 @@
     return prev[b.length];
   }
 
-  function findInSource(source, selectedText, beforeCtx, afterCtx) {
+  // `hidden`: sorted [start, end) source ranges the reader never sees (HTML
+  // tags, comments — Core.hiddenRanges). A match inside one is no match (it
+  // would annotate an attribute value), and they are left out of the text
+  // around a candidate: a table row is mostly tags, and counted as context
+  // they made every cell lose to a same-worded passage in plain prose.
+  // `nth`: how many times the selected text occurs in the rendered document
+  // before the selection. It only settles what the context cannot: the same
+  // words in identical surroundings (repeated sections of a report).
+  function findInSource(source, selectedText, beforeCtx, afterCtx, hidden, nth) {
+    hidden = hidden || [];
+    // Index of the first hidden range that ends after pos.
+    const firstAfter = (pos) => {
+      let lo = 0, hi = hidden.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (hidden[mid][1] > pos) hi = mid; else lo = mid + 1; }
+      return lo;
+    };
+    const isHidden = (start, end) => { const r = hidden[firstAfter(start)]; return !!r && r[0] < end; };
+    const visibleBefore = (pos, n) => {
+      let out = '', to = pos;
+      for (let k = firstAfter(pos) - 1; out.length < n && to > 0; k--) {
+        const floor = k >= 0 ? hidden[k][1] : 0;
+        const from = Math.max(floor, to - (n - out.length));
+        out = source.slice(from, to) + out;
+        if (k < 0 || from > floor) break;
+        to = hidden[k][0];
+      }
+      return out;
+    };
+    const visibleAfter = (pos, n) => {
+      let out = '', from = pos;
+      for (let k = firstAfter(pos); out.length < n && from < source.length; k++) {
+        const ceil = k < hidden.length ? hidden[k][0] : source.length;
+        const to = Math.min(ceil, from + (n - out.length));
+        out += source.slice(from, to);
+        if (k >= hidden.length || to < ceil) break;
+        from = hidden[k][1];
+      }
+      return out;
+    };
     const normalizedSel = selectedText.replace(/\r\n/g, '\n');
-    const candidates = [];
+    let candidates = [];
     let pos = -1;
     while ((pos = source.indexOf(normalizedSel, pos + 1)) !== -1) {
       candidates.push({ start: pos, end: pos + normalizedSel.length, score: 0 });
@@ -142,6 +180,7 @@
         candidates.push({ start: at + open.length, end: at + open.length + normalizedSel.length, score: 1 });
       }
     }
+    candidates = candidates.filter(c => !isHidden(c.start, c.end));
     if (!candidates.length) {
       // Neither a literal nor a wholly wrapped occurrence: compare against the
       // reader's view of the source (markers removed, typography normalized).
@@ -159,17 +198,38 @@
           candidates.push({ start: view.map[at], end, score: -1 });
         }
       }
+      candidates = candidates.filter(c => !isHidden(c.start, c.end));
     }
     if (!candidates.length) return null;
     if (candidates.length === 1) return candidates[0];
     const before = stripMarkdownInline(beforeCtx).slice(-40);
     const after = stripMarkdownInline(afterCtx).slice(0, 40);
     for (const candidate of candidates) {
-      const sourceBefore = stripMarkdownInline(source.slice(Math.max(0, candidate.start - 80), candidate.start)).slice(-40);
-      const sourceAfter = stripMarkdownInline(source.slice(candidate.end, candidate.end + 80)).slice(0, 40);
+      const sourceBefore = stripMarkdownInline(visibleBefore(candidate.start, 80)).slice(-40);
+      const sourceAfter = stripMarkdownInline(visibleAfter(candidate.end, 80)).slice(0, 40);
       candidate.score += lcsLength(before, sourceBefore) + lcsLength(after, sourceAfter);
     }
     candidates.sort((a, b) => b.score - a.score);
+    // Near-identical neighbours (table rows that differ in one far cell) tie
+    // on 40 characters: let all the context the caller gave settle it.
+    const tied = candidates.filter(c => c.score === candidates[0].score);
+    if (tied.length > 1) {
+      const wideBefore = stripMarkdownInline(beforeCtx);
+      const wideAfter = stripMarkdownInline(afterCtx);
+      for (const c of tied) {
+        c.wide = lcsLength(wideBefore, stripMarkdownInline(visibleBefore(c.start, wideBefore.length + 40)).slice(-wideBefore.length)) +
+          lcsLength(wideAfter, stripMarkdownInline(visibleAfter(c.end, wideAfter.length + 40)).slice(0, wideAfter.length));
+      }
+      tied.sort((a, b) => b.wide - a.wide);
+      const same = tied.filter(c => c.wide === tied[0].wide);
+      if (same.length > 1 && nth != null) {
+        const starts = [...new Set(candidates.map(c => c.start))].sort((a, b) => a - b);
+        const off = (c) => Math.abs(starts.indexOf(c.start) - nth);
+        same.sort((a, b) => off(a) - off(b));
+        return same[0];
+      }
+      return tied[0];
+    }
     return candidates[0];
   }
 
