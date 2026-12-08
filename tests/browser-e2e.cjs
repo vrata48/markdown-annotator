@@ -210,6 +210,10 @@ async function selectText(page, needle) {
     await writeChanges('# Plan\n\nThe quick red fox jumps over the lazy dog.\n\n- one\n- two\n- three\n\nUntouched tail.\n\n| a | b |\n|---|---|\n| Copy data and indexes | 4 hours |\n\nA whole new ending.');
     await page.evaluate(() => reloadFromDisk());
     await page.locator('#rail-chg:not([hidden])').waitFor();
+    // Off until asked for: the rail counts the changes, the document stays clean.
+    assert(await page.locator('#rail-chg.off').count() === 1 && await page.locator('#btn-changes .rail-count').textContent() === '6' &&
+      await page.locator('#content [class*="chg-"]').count() === 0, 'changes were marked before being asked for');
+    await page.locator('#btn-changes').click();
     const marks = await page.evaluate(() => ({
       count: document.querySelector('#changes-count').textContent,
       changed: [...document.querySelectorAll('#content .chg-changed')].map(el => el.textContent),

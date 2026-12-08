@@ -140,6 +140,7 @@ const server = createStaticServer();
   try {
     await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.waitForFunction(() => typeof markdownit === 'function' && typeof window.AnnotatorCore === 'object' && typeof render === 'function');
+    await page.evaluate(() => { changesShown = true; });  // off by default in the app
     await page.evaluate(() => { state.fileOpen = true; document.body.classList.add('file-open'); });
 
     for (let it = 0; it < ITER; it++) {

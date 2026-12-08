@@ -1078,14 +1078,15 @@ let changeBaseUnits = null;  // [{text, tag}] of state.changeBase, built on firs
 let changeEls = [];
 let changeIndex = -1;
 let changeCount = 0;
-let changesShown = true;     // the rail toggle: hiding the marks keeps the comparison
+// The rail toggle: hiding the marks keeps the comparison. Off until asked for
+// (the rail still shows the count), and the choice is remembered.
+let changesShown = getFlag('changes-shown');
 
 function noteReload(before) {
   if (before === state.rawMarkdown) return;  // touched, not changed: keep the earlier comparison
   state.changeBase = before;
   changeBaseUnits = null;
   changeIndex = -1;
-  changesShown = true;
 }
 
 // A page refresh must not lose the comparison — it is how many people pick up
@@ -1334,7 +1335,12 @@ function focusChange(step) {
 
 $('#changes-prev').addEventListener('click', () => focusChange(-1));
 $('#changes-next').addEventListener('click', () => focusChange(1));
-$('#btn-changes').addEventListener('click', () => { changesShown = !changesShown; changeIndex = -1; render(); });
+$('#btn-changes').addEventListener('click', () => {
+  changesShown = !changesShown;
+  setFlag('changes-shown', changesShown);
+  changeIndex = -1;
+  render();
+});
 
 // Re-renders keep the reader's place (annotating must not jump the page);
 // opening a *different* document passes {fresh: true} to start at the top.
